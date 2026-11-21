@@ -101,3 +101,93 @@ def test_index_page_served(client):
     r = c.get("/")
     assert r.status_code == 200
     assert "text/html" in r.headers["content-type"]
+
+
+def test_write_response_reports_delta_total_and_version(client):
+    c, _ = client
+    # eight distinct sectors -> eight new 512-byte payload files
+    payload = b"".join(bytes([i]) * 512 for i in range(8))
+    payload_hex = payload.hex()
+    before = c.get("/api/status").json()["store"]["total_payload_bytes"]
+
+    r = c.put("/api/clones/clone-a/blocks/2", json={"data_hex": payload_hex}).json()
+    assert r["ok"] is True and r["operation"] == "overwrite"
+    assert r["block_no"] == 2 and r["kind"] == "data"
+    assert r["payload_delta_bytes"] == 8 * 512
+    assert r["volume_total_bytes"] == r["total_payload_bytes"]
+    assert r["version"] >= 1
+    # total reflects only payload files, not clone maps/indexes
+    status = c.get("/api/status").json()
+    assert status["store"]["total_payload_bytes"] == before + 4096
+    assert status["version"] == r["version"]
+    import hashlib
+    assert r["hash"] == hashlib.sha256(bytes.fromhex(payload_hex)).hexdigest()
+
+    # A read still returns the full 4 KiB block and the whole-block sha256.
+    got = c.get("/api/clones/clone-a/blocks/2").json()
+    assert got["length"] == 4096
+    assert got["data_hex"] == payload_hex
+    assert got["sha256"] == r["hash"]
+
+    d = c.delete("/api/clones/clone-a/blocks/2").json()
+    assert d["payload_delta_bytes"] == -4096
+    assert d["volume_total_bytes"] == before
+    assert d["version"] > r["version"]
+
+
+def test_retirement_poll_reports_total_and_same_version(client):
+    c, _ = client
+    c.put("/api/clones/clone-a/blocks/0", json={"pattern": "ones"})
+    started = c.post("/api/retirement/start").json()
+    assert "version" in started and "volume_total_bytes" in started
+
+    import time
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        st = c.get("/api/retirement").json()
+        if st["state"] == "completed":
+            break
+        time.sleep(0.05)
+    status = c.get("/api/status").json()
+    assert st["volume_total_bytes"] == status["store"]["total_payload_bytes"]
+    assert st["version"] == status["version"]
+
+
+def test_shared_sector_writes_conserve_payload_bytes(client):
+    """Two blocks differing by one sector add exactly 4608 bytes."""
+    c, _ = client
+    shared = [(b"SHARED|%d|" % i) * 60 for i in range(7)]
+    shared = [s[:512].ljust(512, b"x") for s in shared]
+    only_a = b"A" * 512
+    only_b = b"B" * 512
+    block_a = b"".join(shared + [only_a])
+    block_b = b"".join(shared + [only_b])
+    before = c.get("/api/status").json()["store"]["total_payload_bytes"]
+
+    ra = c.put("/api/clones/clone-a/blocks/5",
+               json={"data_hex": block_a.hex()}).json()
+    rb = c.put("/api/clones/clone-b/blocks/7",
+               json={"data_hex": block_b.hex()}).json()
+    after = c.get("/api/status").json()["store"]["total_payload_bytes"]
+    assert after - before == 4608
+    assert ra["version"] < rb["version"]
+
+    got_a = c.get("/api/clones/clone-a/blocks/5").json()
+    got_b = c.get("/api/clones/clone-b/blocks/7").json()
+    assert got_a["data_hex"] == block_a.hex()
+    assert got_b["data_hex"] == block_b.hex()
+
+    d = c.delete("/api/clones/clone-a/blocks/5").json()
+    assert d["payload_delta_bytes"] == -512
+    got_b = c.get("/api/clones/clone-b/blocks/7").json()
+    assert got_b["data_hex"] == block_b.hex()
+    assert (c.get("/api/status").json()["store"]["total_payload_bytes"]
+            == after - 512)
+
+
+def test_ledger_js_served(client):
+    c, _ = client
+    r = c.get("/static/ledger.js")
+    assert r.status_code == 200
+    assert "javascript" in r.headers["content-type"]
+    assert "recordOperation" in r.text

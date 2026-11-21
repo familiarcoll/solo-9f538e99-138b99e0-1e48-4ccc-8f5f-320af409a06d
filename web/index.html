@@ -65,6 +65,8 @@
   .chip { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
     background: var(--panel2); border: 1px solid var(--line); cursor: pointer; }
   .chip.discard { border-color: #5a1d26; color: var(--red); }
+  .delta-pos { color: var(--green); } .delta-neg { color: var(--amber); }
+  #ledger-body td { font-family: var(--mono); font-size: 11px; }
 </style>
 </head>
 <body>
@@ -164,11 +166,69 @@
     <h2>clone-b 改动映射</h2>
     <div id="map-b"></div>
   </section>
+
+  <!-- 载荷增减账本 -->
+  <section class="panel span2">
+    <h2>载荷增减（按盘与块号，卷总量取最新版本）</h2>
+    <div class="kv" style="margin-bottom:8px">
+      <div class="k">卷载荷总量</div>
+      <div class="mono"><span id="led-total">—</span>
+        <span class="muted">（版本 <span id="led-version">—</span>；只计 store/ 载荷实长）</span></div>
+    </div>
+    <table>
+      <thead><tr><th>版本</th><th>操作</th><th>盘</th><th>块号</th>
+        <th>本次增减</th><th>回包时卷总量</th></tr></thead>
+      <tbody id="ledger-body"><tr><td colspan="6" class="muted">尚无写操作</td></tr></tbody>
+    </table>
+    <div class="muted" style="margin-top:8px">
+      较新的回包先到时，迟到的另一盘回包仍记录自己的增减；卷总量只由更高版本更新。
+    </div>
+  </section>
 </main>
 
+<script src="/static/ledger.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 let snapshot = null;
+
+// Volume total shown on the page comes from Ledger: it only moves forward to
+// the highest version seen.  A late reply from the other clone still gets its
+// own row (with its own delta) but cannot roll the total back.
+let ledger = Ledger.create();
+
+function noteVolume(payload) {
+  Ledger.mergeVolume(ledger, payload);
+  renderLedgerHeader();
+}
+
+function renderLedgerHeader() {
+  $("led-total").textContent = ledger.volumeTotal === null
+    ? "—" : `${ledger.volumeTotal} B`;
+  $("led-version").textContent = ledger.volumeVersion === null
+    ? "—" : ledger.volumeVersion;
+  const body = ledger.rows.length
+    ? ledger.rows.map(row => {
+        const sign = row.delta > 0 ? "+" : "";
+        const cls = row.delta > 0 ? "delta-pos" : (row.delta < 0 ? "delta-neg" : "muted");
+        return `<tr>
+          <td>${row.version === undefined ? "—" : row.version}</td>
+          <td>${esc(row.operation || "—")}</td>
+          <td>${esc(row.clone || "—")}</td>
+          <td>${row.blockNo === null || row.blockNo === undefined ? "—" : row.blockNo}</td>
+          <td class="${cls}">${sign}${row.delta} B</td>
+          <td>${row.total === undefined ? "—" : row.total + " B"}</td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="6" class="muted">尚无写操作</td></tr>';
+  $("ledger-body").innerHTML = body;
+}
+
+function pushLedger(operation, res, clone) {
+  Ledger.recordOperation(ledger, res, {
+    operation, clone, blockNo: res.block_no,
+  });
+  renderLedgerHeader();
+}
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -198,13 +258,19 @@ function retBadge(st) {
 
 function renderVol(s) {
   const t = s.template;
+  noteVolume(s);
+  // Volume total on the page always follows the highest version received,
+  // so a stale status reply cannot roll it back either.
+  const shownTotal = ledger.volumeTotal === null
+    ? s.store.total_payload_bytes : ledger.volumeTotal;
   const rows = [
-    ["块大小 / 块数", `${s.block_size} B × ${s.block_count}`],
+    ["块大小 / 块数", `${s.block_size} B × ${s.block_count}（按 ${s.sector_size} B 扇区去重）`],
     ["模板索引", t.index_present
       ? `<span class="ok">存在</span>（${t.blocks} 块，只读）`
       : `<span class="warn">已移除</span>`],
-    ["store 文件数（物理块）", `${s.store.files_on_disk} 个，去重节省 ${s.store.deduplicated_bytes} B`],
-    ["逻辑块引用 / 不同物理块", `${s.store.logical_block_refs} 次引用 → ${s.store.distinct_referenced} 个不同块（仍被引用的模板块只存一份）`],
+    ["store 文件数（物理载荷）", `${s.store.files_on_disk} 个，去重节省 ${s.store.deduplicated_bytes} B`],
+    ["逻辑块引用 / 不同块内容", `${s.store.logical_block_refs} 次引用 → ${s.store.distinct_referenced} 个不同块（仍被引用的模板块只存一份）`],
+    ["载荷总量（实长）", `${shownTotal} B（版本 v${ledger.volumeVersion ?? s.version}；索引与映射不计）`],
     ["无引用文件", s.store.unreferenced_files.length
       ? `<span class="err">${s.store.unreferenced_files.length} 个（退役 GC 后应为 0）</span>`
       : `<span class="ok">0 个</span>`],
@@ -234,6 +300,7 @@ function renderVol(s) {
 function renderRetirement(st) {
   const r = st.retirement;
   retBadge(r.state || "idle");
+  if (r.state !== "idle" && typeof r.version === "number") noteVolume(r);
   if (!r || r.state === "idle") {
     $("ret-detail").innerHTML = `<div class="k">状态</div><div>未开始退役</div>`;
     $("ret-progress-wrap").style.display = "none";
@@ -255,6 +322,9 @@ function renderRetirement(st) {
   }
   if (r.index_removed !== undefined) rows.push(["模板索引", r.index_removed ? '<span class="warn">已删除</span>' : "保留中"]);
   if (r.gc_deleted) rows.push(["GC 已删除块", `${r.gc_deleted.length} 个`]);
+  if (typeof r.version === "number") {
+    rows.push(["卷载荷总量 / 版本", `${r.volume_total_bytes} B / v${r.version}`]);
+  }
   if (r.error) rows.push(["<span class='err'>失败原因</span>", `<span class="err mono">${esc(r.error)}</span>`]);
   if (r.completed_at) rows.push(["完成时间", new Date(r.completed_at * 1000).toLocaleString()]);
   $("ret-detail").innerHTML = rows.map(([k, v]) =>
@@ -310,7 +380,12 @@ async function doWrite() {
   try {
     const r = await api(`/api/clones/${name}/blocks/${no}`, {
       method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-    flash($("op-flash"), `覆盖成功：${name} 块 ${r.block_no} → ${r.hash.slice(0,16)}…`, true);
+    r.clone = name;
+    pushLedger("覆盖", r, name);
+    flash($("op-flash"),
+      `覆盖成功：${name} 块 ${r.block_no} → ${r.hash.slice(0,16)}… · ` +
+      `载荷 ${r.payload_delta_bytes >= 0 ? "+" : ""}${r.payload_delta_bytes} B · ` +
+      `卷总量 ${r.volume_total_bytes} B（v${r.version}）`, true);
     await refresh(); doRead();
   } catch (e) { flash($("op-flash"), "覆盖失败：" + e.message, false); }
 }
@@ -319,8 +394,13 @@ async function doDiscard() {
   const name = $("clone").value, no = parseInt($("block-no").value, 10);
   if (!confirm(`确认丢弃 ${name} 的块 ${no}？丢弃后读取返回全零。`)) return;
   try {
-    await api(`/api/clones/${name}/blocks/${no}`, {method: "DELETE"});
-    flash($("op-flash"), `已丢弃：${name} 块 ${no} 现在读零`, true);
+    const r = await api(`/api/clones/${name}/blocks/${no}`, {method: "DELETE"});
+    r.clone = name;
+    pushLedger("丢弃", r, name);
+    flash($("op-flash"),
+      `已丢弃：${name} 块 ${no} 现在读零 · ` +
+      `载荷 ${r.payload_delta_bytes >= 0 ? "+" : ""}${r.payload_delta_bytes} B · ` +
+      `卷总量 ${r.volume_total_bytes} B（v${r.version}）`, true);
     await refresh(); doRead();
   } catch (e) { flash($("op-flash"), "丢弃失败：" + e.message, false); }
 }
@@ -332,6 +412,7 @@ $("btn-refresh").onclick = refresh;
 $("btn-retire").onclick = async () => {
   try {
     const r = await api("/api/retirement/start", {method: "POST"});
+    noteVolume(r);  // polling replies carry the same sequence as block ops
     $("ret-flash").innerHTML = r.started
       ? `<span class="ok">退役已在后台启动</span>`
       : `<span class="muted">${esc(r.message || "")}</span>`;

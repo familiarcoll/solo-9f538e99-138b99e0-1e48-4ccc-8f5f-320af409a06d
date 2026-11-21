@@ -85,6 +85,8 @@ def _decode_write(body: BlockWrite) -> bytes:
 
 
 def _read_payload(read) -> dict:
+    """Read response: unchanged fields, always a whole 4 KiB block and its
+    whole-block SHA-256 even when the underlying payload is sector-addressed."""
     return {
         "block_no": int(read.ref.split(":")[1]) if read.ref and ":" in read.ref else None,
         "source": read.source,
@@ -100,6 +102,11 @@ def _read_payload(read) -> dict:
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/static/ledger.js")
+async def ledger_js() -> FileResponse:
+    return FileResponse(WEB_DIR / "ledger.js", media_type="text/javascript")
 
 
 @app.get("/api/status")
@@ -128,7 +135,6 @@ async def overwrite_clone_block(name: str, block_no: int, body: BlockWrite) -> d
 async def discard_clone_block(name: str, block_no: int) -> dict:
     result = svc().discard_block(name, block_no)
     return {"ok": True, "operation": "discard", **result}
-
 
 @app.get("/api/template/blocks/{block_no}")
 async def read_template_block(block_no: int) -> Response:
